@@ -60,7 +60,10 @@ static inline void kg_art_set_arg(struct pt_regs *regs, int n, unsigned long v)
 }
 #endif
 
-#define KG_ABI		10
+/* 11: a rule key may be a full uid, so a level set in one android
+ * user no longer applies to the app in the others
+ */
+#define KG_ABI		11
 #define KG_MAX_APPS	512
 #define KG_SEEN_MAX	256
 #define KG_APP_MIN	10000
@@ -73,6 +76,7 @@ static inline void kg_art_set_arg(struct pt_regs *regs, int n, unsigned long v)
 #define KG_ISO_MIN	90000
 #define KG_ISO_MAX	99999
 #define KG_USER_OFF	100000
+#define KG_USER_MAX	999
 #define KG_FLAG_MEM	1
 #define KG_FLAG_FILE	2
 #define KG_FLAG_WATCH	4
@@ -109,6 +113,24 @@ static u8 kg_sys_flags;
 bool kg_execmem_sys_active(void)
 {
 	return READ_ONCE(kg_sys_flags) != 0;
+}
+
+/*
+ * A key holds either a full uid (userid * KG_USER_OFF + appid), which
+ * matches that one app in that one android user, or a bare appid, which
+ * matches that app in every user. The same two forms kg_prop takes, so a
+ * decision made in one android user no longer judges the app in another.
+ */
+static bool kg_key_ok(u32 key)
+{
+	u32 appid = key % KG_USER_OFF;
+
+	if (appid < KG_APP_MIN || appid > KG_APP_MAX)
+		return false;
+	if (key / KG_USER_OFF > KG_USER_MAX)
+		return false;
+
+	return true;
 }
 
 static u8 kg_sys_now(u32 uid)
@@ -216,12 +238,14 @@ static int kg_web_report(char *out, size_t max)
 static u8 kg_flags_now(u32 *out_appid, bool *soft)
 {
 	struct kg_table *t;
-	u32 appid;
+	u32 uid, user, appid, key;
 	u8 flags = 0;
 	bool found = false;
-	int i;
+	int i, exact = -1, wild = -1;
 
-	appid = from_kuid(&init_user_ns, current_uid()) % KG_USER_OFF;
+	uid = from_kuid(&init_user_ns, current_uid());
+	user = uid / KG_USER_OFF;
+	appid = uid % KG_USER_OFF;
 	if (appid < KG_APP_MIN) {
 		u32 base = kg_cred_base_appid();
 
@@ -247,15 +271,26 @@ static u8 kg_flags_now(u32 *out_appid, bool *soft)
 	if (out_appid)
 		*out_appid = appid;
 
+	/* the key of this app in this android user; the appid alone stays
+	 * the entry that covers every user
+	 */
+	key = user * KG_USER_OFF + appid;
+
 	rcu_read_lock();
 	t = rcu_dereference(kg_table);
 	if (t) {
 		for (i = 0; i < t->count; i++) {
-			if (t->id[i] == appid) {
-				flags = t->flags[i];
-				found = true;
+			if (t->id[i] == key) {
+				exact = i;
 				break;
 			}
+			if (t->id[i] == appid && wild < 0)
+				wild = i;
+		}
+		i = exact >= 0 ? exact : wild;
+		if (i >= 0) {
+			flags = t->flags[i];
+			found = true;
 		}
 	}
 	rcu_read_unlock();
@@ -1164,7 +1199,7 @@ static int kg_add(u32 appid, u32 flags)
 	struct kg_table *old, *t;
 	int i;
 
-	if (appid < KG_APP_MIN || appid > KG_APP_MAX)
+	if (!kg_key_ok(appid))
 		return -ERANGE;
 	if (flags > KG_FLAG_ALL)
 		return -EINVAL;

@@ -7,3 +7,4 @@ cc -I. -std=gnu11 -O1 -o kg_prop_bench kg_prop_bench.c
 rm -f kg_prop_body.c kg_prop_bench
 
 sh exec/run.sh
+sh cred/run.sh

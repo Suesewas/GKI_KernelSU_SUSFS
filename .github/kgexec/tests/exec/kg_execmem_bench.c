@@ -36,10 +36,18 @@ long kg_kernel_read(struct file *f, void *buf, size_t n, loff_t *pos)
 
 #include "kg_execmem_body.c"
 
+/* Флаги, как их видит ядро для текущего uid стенда. */
+static u8 kg_flags_test(void)
+{
+	return kg_flags_now(NULL, NULL);
+}
+
 static int fails;
+static int checks;
 
 static void chk(const char *what, int ok)
 {
+	checks++;
 	printf("%-56s %s\n", what, ok ? "ок" : "СБОЙ");
 	if (!ok)
 		fails++;
@@ -107,7 +115,29 @@ int main(void)
 	chk("путь движка виден в отчёте",
 	    strstr(report, "web 1\n") && strstr(report, "webpath /product/app/Vanadium/"));
 	chk("признак ядра поднят до нового",
-	    strstr(report, "abi 10\n") != NULL);
+	    strstr(report, "abi 11\n") != NULL);
+
+	/* -- ключ одного пользователя не судит приложение в другом -- */
+	chk("правило на полный uid принимается", cmd("add 1010281 1") == 0);
+	chk("правило на чужой uid отвергается по диапазону",
+	    cmd("add 100010281 1") == -ERANGE);
+	kg_test_uid = 1010281;
+	chk("в своём пользователе правило действует",
+	    kg_flags_test() == 1);
+	kg_test_uid = 1110281;
+	chk("в другом пользователе того же приложения правила нет",
+	    kg_flags_test() == 0);
+	chk("общий appid принимается рядом", cmd("add 10281 2") == 0);
+	kg_test_uid = 1110281;
+	chk("общий appid действует там, где своего правила нет",
+	    kg_flags_test() == 2);
+	kg_test_uid = 1010281;
+	chk("свой ключ выигрывает у общего", kg_flags_test() == 1);
+	chk("своё правило снимается", cmd("del 1010281") == 0);
+	kg_test_uid = 1010281;
+	chk("после снятия действует общий appid", kg_flags_test() == 2);
+	chk("общий appid снимается", cmd("del 10281") == 0);
+	kg_test_uid = 10281;
 
 	/* -- без признака движок открывается -- */
 	chk("без признака движок отдаётся", cmd("add 10281 2") == 0);
@@ -170,7 +200,7 @@ int main(void)
 	    cmd("web /product/app/Other/") == -EPERM);
 	chk("после пломбы запрет остаётся в силе", kg_dex_block_open(web));
 
-	printf("\nпроверок: %d, сбоев: %d\n", 33, fails);
+	printf("\nпроверок: %d, сбоев: %d\n", checks, fails);
 	puts(fails ? "KGEXEC-FAIL" : "KGEXEC-OK");
 
 	return fails ? 1 : 0;

@@ -37,6 +37,7 @@
 #define KG_APP_MAX	19999
 #define KG_SYS_MAX	9999
 #define KG_SYS_UID	1000
+#define KG_USER_MAX	999
 
 #define KG_WHY_UID	1
 #define KG_WHY_CAPS	2
@@ -184,7 +185,48 @@ static inline u32 kg_cred_slot(pid_t pid)
 	return hash_32((u32)pid, KG_CRED_BITS);
 }
 
-static bool kg_trusted(u32 appid)
+/*
+ * An entry holds either a full uid (userid * KG_USER_OFF + appid), which
+ * trusts that one app in that one android user, or a bare appid, which
+ * trusts it in every user. kg_prop takes the same two forms. Without this
+ * an app trusted in the owner's user was trusted in every other user too,
+ * and a decision taken for one user judged the app in all of them.
+ */
+static bool kg_key_ok(u32 key)
+{
+	u32 appid = key % KG_USER_OFF;
+
+	if (appid < KG_SYS_UID || appid > 99999)
+		return false;
+	if (key / KG_USER_OFF > KG_USER_MAX)
+		return false;
+
+	return true;
+}
+
+static bool kg_trusted_uid(u32 uid)
+{
+	struct kg_trust_set *s;
+	u32 appid = uid % KG_USER_OFF;
+	bool ok = false;
+	int i;
+
+	rcu_read_lock();
+	s = rcu_dereference(kg_trust_live);
+	if (s) {
+		for (i = 0; i < s->n; i++) {
+			if (s->id[i] == uid || s->id[i] == appid) {
+				ok = true;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+
+	return ok;
+}
+
+static bool kg_trust_has(u32 key)
 {
 	struct kg_trust_set *s;
 	bool ok = false;
@@ -194,7 +236,7 @@ static bool kg_trusted(u32 appid)
 	s = rcu_dereference(kg_trust_live);
 	if (s) {
 		for (i = 0; i < s->n; i++) {
-			if (s->id[i] == appid) {
+			if (s->id[i] == key) {
 				ok = true;
 				break;
 			}
@@ -521,7 +563,7 @@ void kg_cred_commit(struct task_struct *task, const struct cred *new)
 	else if (bapp < KG_APP_MIN && down && capgain)
 		why = KG_WHY_POSE;
 
-	if (mode && why && base != 0 && !kg_trusted(bapp)) {
+	if (mode && why && base != 0 && !kg_trusted_uid(base)) {
 		bool kill = mode >= 2 && READ_ONCE(kg_cred_enforce) &&
 			    task == current;
 
@@ -556,13 +598,13 @@ u32 kg_cred_base_appid(void)
 	rcu_read_lock();
 	r = kg_cred_find(task_pid_nr(current), current->start_time);
 	if (r)
-		base = READ_ONCE(r->base) % KG_USER_OFF;
+		base = READ_ONCE(r->base);
 	rcu_read_unlock();
 
-	if (kg_trusted(base))
+	if (kg_trusted_uid(base))
 		return 0;
 
-	return base;
+	return base % KG_USER_OFF;
 }
 
 bool kg_cred_is_system_server(void)
@@ -889,7 +931,7 @@ static int kg_trust_add(u32 appid)
 	struct kg_trust_set *s;
 	int i;
 
-	if (appid < KG_SYS_UID || appid > 99999)
+	if (!kg_key_ok(appid))
 		return -ERANGE;
 
 	if (kg_trust_pending) {
@@ -904,7 +946,7 @@ static int kg_trust_add(u32 appid)
 		return 0;
 	}
 
-	if (kg_trusted(appid))
+	if (kg_trust_has(appid))
 		return 0;
 
 	s = kg_trust_copy();
@@ -938,7 +980,10 @@ static int kg_cred_show(struct seq_file *m, void *v)
 	unsigned long flags;
 	int i, n;
 
-	seq_puts(m, "abi 5\n");
+	/* 6: a trust entry may be a full uid, so trust granted in one
+	 * android user no longer covers the app in the others
+	 */
+	seq_puts(m, "abi 6\n");
 	seq_printf(m, "on %d\n",
 		   static_key_enabled(&kg_cred_key.key) ? 1 : 0);
 	seq_printf(m, "enforce %d\n", READ_ONCE(kg_cred_enforce) ? 1 : 0);
