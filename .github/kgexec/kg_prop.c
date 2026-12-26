@@ -18,6 +18,7 @@
 #include <linux/namei.h>
 #include <linux/printk.h>
 #include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -29,8 +30,8 @@
 
 #include <linux/kg_prop.h>
 
-#define KG_PROP_ABI	3
-#define KG_PROP_MAX	192
+#define KG_PROP_ABI	4
+#define KG_PROP_MAX	1024
 #define KG_PROP_LEN	128
 #define KG_PROP_W	127
 #define KG__STR(x)	#x
@@ -43,7 +44,6 @@
 #define KG_REMAP_MAX	64
 #define KG_PATH_MAX	256
 #define KG_CMD_MAX	512
-#define KG_OUT_MAX	8192
 
 /*
  * key holds either a full uid (userid * KG_USER_OFF + appid), which matches
@@ -182,16 +182,15 @@ static struct kg_prop_table *kg_prop_clone(struct kg_prop_table *old)
 {
 	struct kg_prop_table *t;
 
-	t = kmalloc(sizeof(*t), GFP_KERNEL);
+	t = kvmalloc(sizeof(*t), GFP_KERNEL);
 	if (!t)
 		return NULL;
 
 	if (old) {
 		t->count = old->count;
-		memcpy(t->e, old->e, sizeof(t->e));
+		memcpy(t->e, old->e, old->count * sizeof(t->e[0]));
 	} else {
 		t->count = 0;
-		memset(t->e, 0, sizeof(t->e));
 	}
 
 	return t;
@@ -211,7 +210,7 @@ static void kg_prop_publish(struct kg_prop_table *t)
 		static_branch_disable(&kg_prop_key);
 
 	if (old)
-		kfree_rcu(old, rcu);
+		kvfree_rcu(old, rcu);
 }
 
 static bool kg_prop_path_ok(const char *p)
@@ -289,8 +288,10 @@ static int kg_prop_add(u32 key, const char *target, const char *redirect)
 	}
 
 	if (t->count >= KG_PROP_MAX) {
-		kfree(t);
+		kvfree(t);
 		mutex_unlock(&kg_prop_lock);
+		pr_warn_ratelimited("table full at %d, uid %u keeps the real area\n",
+				    KG_PROP_MAX, key);
 		return -ENOSPC;
 	}
 
@@ -337,12 +338,80 @@ static int kg_prop_del(u32 key)
 	}
 
 	if (j == old->count) {
-		kfree(t);
+		kvfree(t);
 		mutex_unlock(&kg_prop_lock);
 		return -ENOENT;
 	}
 
 	t->count = j;
+	kg_prop_publish(t);
+	mutex_unlock(&kg_prop_lock);
+
+	return 0;
+}
+
+/*
+ * Every rule of one uid is replaced by a single one in a single publish.
+ *
+ * The helper lays a rule per context file before the copy is whole, and the
+ * fold then adds the rule for the whole directory. Dropping the per-file
+ * rules with del first leaves a gap: between the two publishes the uid has
+ * no rule at all, and whatever opens the area in that gap reads the real
+ * values until it is restarted. Doing both in one publish leaves no gap,
+ * and the slots the per-file rules held come back.
+ */
+static int kg_prop_only(u32 key, const char *target, const char *redirect)
+{
+	struct kg_prop_table *old, *t;
+	size_t tlen;
+	int i, j;
+
+	if (!kg_prop_key_ok(key))
+		return -ERANGE;
+	if (!kg_prop_path_ok(target) || !kg_prop_path_ok(redirect))
+		return -EINVAL;
+
+	tlen = strnlen(target, KG_PROP_LEN);
+	if (tlen == 0)
+		return -EINVAL;
+	if ((target[tlen - 1] == '/') !=
+	    (redirect[strnlen(redirect, KG_PROP_LEN) - 1] == '/'))
+		return -EINVAL;
+
+	mutex_lock(&kg_prop_lock);
+	if (kg_prop_sealed) {
+		mutex_unlock(&kg_prop_lock);
+		return -EPERM;
+	}
+
+	old = rcu_dereference_protected(kg_prop_map,
+					lockdep_is_held(&kg_prop_lock));
+	t = kg_prop_clone(old);
+	if (!t) {
+		mutex_unlock(&kg_prop_lock);
+		return -ENOMEM;
+	}
+
+	for (i = 0, j = 0; old && i < old->count; i++) {
+		if (old->e[i].key == key)
+			continue;
+		t->e[j] = old->e[i];
+		j++;
+	}
+
+	if (j >= KG_PROP_MAX) {
+		kvfree(t);
+		mutex_unlock(&kg_prop_lock);
+		pr_warn_ratelimited("table full at %d, uid %u keeps the real area\n",
+				    KG_PROP_MAX, key);
+		return -ENOSPC;
+	}
+
+	t->e[j].key = key;
+	t->e[j].tlen = (u32)tlen;
+	strscpy(t->e[j].target, target, KG_PROP_LEN);
+	strscpy(t->e[j].redirect, redirect, KG_PROP_LEN);
+	t->count = j + 1;
 	kg_prop_publish(t);
 	mutex_unlock(&kg_prop_lock);
 
@@ -380,37 +449,37 @@ static int kg_prop_seal(void)
 	return 0;
 }
 
-static ssize_t kg_prop_proc_read(struct file *file, char __user *ubuf,
-				 size_t len, loff_t *off)
+/*
+ * The listing grows with the table, so it goes out through seq_file: the
+ * fixed buffer it used before cut the list in the middle, and the state of
+ * the table could not be read at all once it held more than a few dozen
+ * rules. The three header lines keep their order and their place, because
+ * the layer reads the rules from the fourth line on.
+ */
+static int kg_prop_show(struct seq_file *m, void *v)
 {
 	struct kg_prop_table *t;
-	char *out;
-	int n = 0, i;
-	ssize_t ret;
-
-	out = kmalloc(KG_OUT_MAX, GFP_KERNEL);
-	if (!out)
-		return -ENOMEM;
+	int i;
 
 	mutex_lock(&kg_prop_lock);
 	t = rcu_dereference_protected(kg_prop_map,
 				      lockdep_is_held(&kg_prop_lock));
-	n += scnprintf(out + n, KG_OUT_MAX - n, "abi %d\n", KG_PROP_ABI);
-	n += scnprintf(out + n, KG_OUT_MAX - n, "sealed %d\n",
-		       kg_prop_sealed ? 1 : 0);
-	n += scnprintf(out + n, KG_OUT_MAX - n, "count %d\n", t ? t->count : 0);
+	seq_printf(m, "abi %d\n", KG_PROP_ABI);
+	seq_printf(m, "sealed %d\n", kg_prop_sealed ? 1 : 0);
+	seq_printf(m, "count %d\n", t ? t->count : 0);
 	if (t) {
-		for (i = 0; i < t->count && n < KG_OUT_MAX - 2 * KG_PROP_LEN; i++)
-			n += scnprintf(out + n, KG_OUT_MAX - n, "%u %s %s\n",
-				       t->e[i].key, t->e[i].target,
-				       t->e[i].redirect);
+		for (i = 0; i < t->count; i++)
+			seq_printf(m, "%u %s %s\n", t->e[i].key,
+				   t->e[i].target, t->e[i].redirect);
 	}
 	mutex_unlock(&kg_prop_lock);
 
-	ret = simple_read_from_buffer(ubuf, len, off, out, n);
-	kfree(out);
+	return 0;
+}
 
-	return ret;
+static int kg_prop_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, kg_prop_show, NULL);
 }
 
 static ssize_t kg_prop_proc_write(struct file *file, const char __user *ubuf,
@@ -440,6 +509,8 @@ static ssize_t kg_prop_proc_write(struct file *file, const char __user *ubuf,
 
 	if (strcmp(verb, "add") == 0 && got >= 4)
 		ret = kg_prop_add(key, target, redirect);
+	else if (strcmp(verb, "only") == 0 && got >= 4)
+		ret = kg_prop_only(key, target, redirect);
 	else if (strcmp(verb, "del") == 0 && got >= 2)
 		ret = kg_prop_del(key);
 	else if (strcmp(verb, "clear") == 0)
@@ -589,8 +660,11 @@ static void kg_prop_remap_now(void)
 		for_each_vma(vmi, vma) {
 			const char *p;
 
-			if (n == KG_REMAP_MAX)
+			if (n == KG_REMAP_MAX) {
+				pr_warn_ratelimited("uid %u over %d spots, the rest keeps the real area\n",
+						    uid, KG_REMAP_MAX);
 				break;
+			}
 			if (!vma->vm_file)
 				continue;
 			p = d_path(&vma->vm_file->f_path, buf, KG_PATH_MAX);
@@ -616,10 +690,17 @@ static void kg_prop_remap_now(void)
 		loff_t size;
 
 		f = filp_open(spot[i].redirect, O_RDONLY | O_CLOEXEC, 0);
-		if (IS_ERR(f))
+		if (IS_ERR(f)) {
+			pr_warn_ratelimited("uid %u remap %s not opened %ld\n",
+					    uid, spot[i].redirect,
+					    PTR_ERR(f));
 			continue;
+		}
 		size = i_size_read(file_inode(f));
 		if (size < (loff_t)spot[i].len) {
+			pr_warn_ratelimited("uid %u remap %s is %lld of %lu\n",
+					    uid, spot[i].redirect,
+					    size, spot[i].len);
 			filp_close(f, NULL);
 			continue;
 		}
@@ -675,9 +756,11 @@ void kg_prop_cred_changed(void)
 }
 
 static const struct proc_ops kg_prop_proc_ops = {
-	.proc_read	= kg_prop_proc_read,
+	.proc_open	= kg_prop_proc_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
 	.proc_write	= kg_prop_proc_write,
-	.proc_lseek	= default_llseek,
 };
 
 static int __init kg_prop_init(void)

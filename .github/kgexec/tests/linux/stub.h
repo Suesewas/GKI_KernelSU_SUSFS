@@ -38,6 +38,9 @@ extern struct task kg_current;
 #define kmalloc(n, f) malloc(n)
 #define kfree(p) free(p)
 #define kfree_rcu(p, field) free(p)
+#define kvmalloc(n, f) malloc(n)
+#define kvfree(p) free(p)
+#define kvfree_rcu(p, field) free(p)
 #define rcu_read_lock() do { } while (0)
 #define rcu_read_unlock() do { } while (0)
 #define rcu_dereference(p) (p)
@@ -85,7 +88,9 @@ static inline long kg_stub_read_buf(char *ub, unsigned long l, loff_t *off,
 #define IS_ERR(p) (0)
 #define ERR_PTR(e) ((void *)0)
 struct file;
-struct proc_ops { void *proc_read; void *proc_write; int proc_lseek; };
+struct proc_ops { void *proc_open; void *proc_read; void *proc_write;
+                  void *proc_lseek; void *proc_release; };
+struct inode;
 extern struct filename *kg_last_out;
 static inline struct filename *getname_kernel(const char *s) {
     struct filename *f = malloc(sizeof(*f));

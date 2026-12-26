@@ -157,20 +157,89 @@ static void bench_remap(void)
    умением */
 static void bench_abi(void)
 {
-    char buf[4096];
-    loff_t off = 0;
-    long n = kg_prop_proc_read(NULL, buf, sizeof(buf) - 1, &off);
+    static struct seq_file m;
 
-    buf[n > 0 ? n : 0] = '\0';
-    chk("чтение отдаёт abi 3", n > 0 && strncmp(buf, "abi 3\n", 6) == 0);
+    m.n = 0;
+    kg_prop_show(&m, NULL);
+    chk("чтение отдаёт abi 4", strncmp(m.buf, "abi 4\n", 6) == 0);
     chk("правило на каталог понимают обе стороны",
         KG_PROP_ABI >= 3);
+    chk("замена всех правил uid понимают обе стороны",
+        KG_PROP_ABI >= 4);
+}
+
+/* Список растёт вместе с таблицей: прежний буфер в 8 КБ обрывал его на
+   середине, и состояние таблицы нельзя было прочитать целиком */
+static void bench_listing(void)
+{
+    static struct seq_file m;
+    char t[64], d[64];
+    int i, lines = 0;
+    const char *p;
+
+    kg_prop_proc_write(NULL, "clear", 5, NULL);
+    for (i = 0; i < 400; i++) {
+        snprintf(t, sizeof(t), "/proc/list%d", i);
+        snprintf(d, sizeof(d), "/dev/list%d", i);
+        add(10097, t, d);
+    }
+    m.n = 0;
+    kg_prop_show(&m, NULL);
+    for (p = m.buf; *p; p++)
+        if (*p == '\n') lines++;
+    chk("список отдаётся целиком, без обрыва", lines == 403);
+    kg_prop_proc_write(NULL, "clear", 5, NULL);
+}
+
+/* Помощник кладёт правило на каждый файл области, свёртка ставит одно на
+   каталог. Снятие прежних отдельной командой оставляло бы просвет, в
+   котором приложение читает настоящие значения */
+static void bench_only(void)
+{
+    char t[64], d[64];
+    int i;
+
+    kg_prop_proc_write(NULL, "clear", 5, NULL);
+    for (i = 0; i < 24; i++) {
+        snprintf(t, sizeof(t), "/dev/__properties__/ctx%d", i);
+        snprintf(d, sizeof(d), "/dev/envspoof/p10098/ctx%d", i);
+        add(10098, t, d);
+    }
+    add(10099, "/dev/__properties__/ctx0", "/dev/envspoof/p10099/ctx0");
+    chk("пофайловые правила стоят",
+        redir(10098, "/dev/__properties__/ctx5") != NULL);
+
+    snprintf(t, sizeof(t), "only 10098 /dev/__properties__/ /dev/envspoof/p10098/");
+    chk("замена принята", kg_prop_proc_write(NULL, t, strlen(t), NULL) > 0);
+    chk("пофайловые сняты",
+        redir(10098, "/dev/__properties__/ctx5") != NULL);
+    chk("правило на каталог работает",
+        strcmp(redir(10098, "/dev/__properties__/ctx5"),
+               "/dev/envspoof/p10098/ctx5") == 0);
+    chk("чужой uid замена не тронула",
+        redir(10099, "/dev/__properties__/ctx0") != NULL);
+
+    {
+        static struct seq_file m;
+        int lines = 0;
+        const char *p;
+
+        m.n = 0;
+        kg_prop_show(&m, NULL);
+        for (p = m.buf; *p; p++)
+            if (*p == '\n') lines++;
+        chk("на uid осталась одна запись вместо двадцати четырёх",
+            lines == 5);
+    }
+    kg_prop_proc_write(NULL, "clear", 5, NULL);
 }
 
 int main(void) {
     char cmd[64];
 
     bench_abi();
+    bench_listing();
+    bench_only();
 
     chk("add точного пути принят", add(10091, "/proc/version", "/dev/envspoof/10091/version") > 0);
     chk("точный путь перенаправлен",
@@ -232,7 +301,7 @@ int main(void) {
         snprintf(d, sizeof(d), "/dev/fill%d", i);
         if (add(10096, t, d) > 0) added++;
     }
-    chk("таблица не переполняется", added <= 192 && added > 100);
+    chk("таблица не переполняется", added <= KG_PROP_MAX && added > 100);
 
     snprintf(cmd, sizeof(cmd), "clear");
     kg_prop_proc_write(NULL, cmd, strlen(cmd), NULL);
