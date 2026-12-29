@@ -526,6 +526,8 @@ static ssize_t kg_prop_proc_write(struct file *file, const char __user *ubuf,
 struct kg_prop_spot {
 	unsigned long addr;
 	unsigned long len;
+	unsigned long ino;
+	dev_t dev;
 	char redirect[KG_PROP_LEN];
 };
 
@@ -678,6 +680,8 @@ static void kg_prop_remap_now(void)
 				continue;
 			spot[n].addr = vma->vm_start;
 			spot[n].len = vma->vm_end - vma->vm_start;
+			spot[n].ino = file_inode(vma->vm_file)->i_ino;
+			spot[n].dev = file_inode(vma->vm_file)->i_sb->s_dev;
 			n++;
 		}
 	}
@@ -696,6 +700,17 @@ static void kg_prop_remap_now(void)
 					    PTR_ERR(f));
 			continue;
 		}
+		/*
+		 * The per-uid copy is built with hard links, so most of its
+		 * files are the very inode the process already maps. Remapping
+		 * one onto itself changes no byte and only costs the process
+		 * its shared mapping, so leave those alone.
+		 */
+		if (file_inode(f)->i_ino == spot[i].ino &&
+		    file_inode(f)->i_sb->s_dev == spot[i].dev) {
+			filp_close(f, NULL);
+			continue;
+		}
 		size = i_size_read(file_inode(f));
 		if (size < (loff_t)spot[i].len) {
 			pr_warn_ratelimited("uid %u remap %s is %lld of %lu\n",
@@ -705,7 +720,7 @@ static void kg_prop_remap_now(void)
 			continue;
 		}
 		got = vm_mmap(f, spot[i].addr, spot[i].len, PROT_READ,
-			      MAP_PRIVATE | MAP_FIXED, 0);
+			      MAP_SHARED | MAP_FIXED, 0);
 		filp_close(f, NULL);
 		if (IS_ERR_VALUE(got))
 			pr_warn_ratelimited("uid %u remap %s failed %ld\n",

@@ -8,6 +8,8 @@ struct kg_remap_log kg_remaps[16];
 int kg_remap_n = 0;
 int kg_open_fail = 0;
 long kg_open_size = 128 * 1024;
+unsigned long kg_open_ino = 0;
+struct super_block_stub kg_sb = { 7 };
 static struct mm_struct kg_mm;
 
 #define static_cut static
@@ -43,6 +45,8 @@ static void map(int i, const char *path, unsigned long addr, unsigned long len)
 {
     g_files[i].f_path.name = path;
     g_files[i].size = 128 * 1024;
+    g_files[i].i_ino = 1000 + i;
+    g_files[i].i_sb = &kg_sb;
     g_vmas[i].vm_start = addr;
     g_vmas[i].vm_end = addr + len;
     g_vmas[i].vm_file = &g_files[i];
@@ -102,6 +106,32 @@ static void bench_remap(void)
         kg_remap_n > 3 && strcmp(kg_remaps[3].src,
             "/dev/envspoof/p10324/u:object_r:other_prop:s0") == 0);
     chk("чужой каталог по правилу не трогается", kg_remap_n == 4);
+    chk("отображение остаётся разделяемым",
+        kg_remap_n > 0 && (kg_remaps[0].flags & MAP_SHARED)
+        && !(kg_remaps[0].flags & MAP_PRIVATE));
+
+    /* Копия области строится жёсткими ссылками, и подменным у почти всех
+       файлов оказывается тот же inode, что уже отображён. Перенос такого
+       файла на себя не меняет ни байта и только отбирает у процесса
+       разделяемое отображение: счётчик обновлений становится приватным и
+       ожидающий свойства больше не просыпается. */
+    kg_open_ino = 1001;
+    remap_case(10324, 5);
+    chk("жёсткая ссылка сама на себя не переносится", kg_remap_n == 3);
+    chk("перенос прочих остался на месте",
+        kg_remap_n > 0 && strcmp(kg_remaps[0].src,
+            "/dev/envspoof/p10324/property_info") == 0);
+
+    g_files[0].i_ino = 1001;
+    g_files[2].i_ino = 1001;
+    g_files[3].i_ino = 1001;
+    remap_case(10324, 5);
+    chk("область целиком из ссылок не переносится вовсе", kg_remap_n == 0);
+    g_files[0].i_ino = 1000;
+    g_files[2].i_ino = 1002;
+    g_files[3].i_ino = 1003;
+    kg_open_ino = 0;
+    remap_case(10324, 5);
     chk("адрес и длина при каталоге сохранены",
         kg_remap_n > 1 && kg_remaps[1].addr == 0x40000 && kg_remaps[1].len == L);
 
