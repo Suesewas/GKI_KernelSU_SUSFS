@@ -224,10 +224,15 @@ jobs:
           # NoMount (pinned in verified mode, else dev tip)
           emit nomount_commit "$(pick "$PIN_NOMOUNT" https://github.com/maxsteeel/nomount.git refs/heads/dev)"
 
-          # KernelSU-Next manager - always built from the official repo's dev branch.
+          # KernelSU-Next manager - built from the official repo, pinned.
           # pershoot's fork is used only for the kernel SUSFS integration (root_commit below),
-          # never for the manager. Manager always builds at latest.
-          emit kernelsu_commit "$(resolve_sha https://github.com/KernelSU-Next/KernelSU-Next.git refs/heads/dev)"
+          # never for the manager.
+          #
+          # Both sides used to float at their branch tips, so the manager
+          # version drifted away from the kernel between builds and stopped
+          # matching the one embedded in the system image. The pair below is
+          # pinned together: bump both or neither.
+          emit kernelsu_commit "5f62366c8d74fafea80c6911068fdc37b1cc7312"
           echo "kernelsu_branch=dev" >> "$GITHUB_OUTPUT"
 
           # Selected root implementation(s). Maps the human-facing choice
@@ -1095,7 +1100,8 @@ jobs:
         set -euo pipefail
 
         KSU_REPO="https://github.com/pershoot/KernelSU-Next.git"
-        KSU_INPUT="dev-susfs"
+        # Pinned together with kernelsu_commit above, see the note there.
+        KSU_INPUT="63da0cb80ed5da28cdaa6c6c13dd0f79c832c2a3"
 
         # Try as branch first, fall back to commit
         if git ls-remote --heads "$KSU_REPO" "$KSU_INPUT" | grep -q .; then
