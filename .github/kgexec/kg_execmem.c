@@ -35,7 +35,16 @@
 
 #include <asm/compat.h>
 
+/* 6.12 moved the header; older trees still only have the asm one */
+#if defined(__has_include)
+#if __has_include(<linux/unaligned.h>)
+#include <linux/unaligned.h>
+#else
 #include <asm/unaligned.h>
+#endif
+#else
+#include <asm/unaligned.h>
+#endif
 
 #include <linux/kg_execmem.h>
 
