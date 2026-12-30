@@ -22,6 +22,11 @@ static inline void seq_printf(struct seq_file *m, const char *fmt, ...)
 		m->n = (int)sizeof(m->buf) - 1;
 }
 
+static inline void seq_puts(struct seq_file *m, const char *s)
+{
+	seq_printf(m, "%s", s);
+}
+
 #define single_open(f, show, d) 0
 #define single_release ((void *)0)
 #define seq_read ((void *)0)

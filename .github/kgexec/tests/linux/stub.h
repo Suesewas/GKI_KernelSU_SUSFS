@@ -38,7 +38,8 @@ extern struct task kg_current;
 #define kmalloc(n, f) malloc(n)
 #define kfree(p) free(p)
 #define kfree_rcu(p, field) free(p)
-#define kvmalloc(n, f) malloc(n)
+extern int kg_alloc_fail;
+#define kvmalloc(n, f) (kg_alloc_fail ? NULL : malloc(n))
 #define kvfree(p) free(p)
 #define kvfree_rcu(p, field) free(p)
 #define rcu_read_lock() do { } while (0)

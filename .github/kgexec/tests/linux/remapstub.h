@@ -43,15 +43,18 @@ struct callback_head { void (*func)(struct callback_head *); };
 #define i_size_read(f) ((f)->size)
 #define filp_close(f, x) do { } while (0)
 
+#define KG_REMAP_LOG 128
+
 struct kg_remap_log {
 	char src[128];
 	unsigned long addr;
 	unsigned long len;
 	unsigned long flags;
 };
-extern struct kg_remap_log kg_remaps[16];
+extern struct kg_remap_log kg_remaps[KG_REMAP_LOG];
 extern int kg_remap_n;
 extern int kg_open_fail;
+extern int kg_mmap_fail;
 extern long kg_open_size;
 extern unsigned long kg_open_ino;
 extern struct super_block_stub kg_sb;
@@ -74,7 +77,9 @@ static inline unsigned long vm_mmap(struct file *f, unsigned long addr,
 				    unsigned long flags, unsigned long off)
 {
 	(void)prot; (void)off;
-	if (kg_remap_n < 16) {
+	if (kg_mmap_fail)
+		return (unsigned long)-12;
+	if (kg_remap_n < KG_REMAP_LOG) {
 		strscpy(kg_remaps[kg_remap_n].src, f->f_path.name, 128);
 		kg_remaps[kg_remap_n].addr = addr;
 		kg_remaps[kg_remap_n].len = len;
