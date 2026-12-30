@@ -138,16 +138,22 @@ static void bench_remap(void)
     remap_case(10999, 5);
     chk("по каталогу чужому uid не подменяется ничего", kg_remap_n == 0);
 
-    /* правило на приложение закрывает все профили, точное — сильнее */
+    /* Правило профиля 0 своим профилем и ограничено: его uid численно
+       равен appid, и общая запись на все профили от него неотличима.
+       Клон без своей записи не переносится вовсе — иначе он уходил в
+       чужой каталог и висел на запуске. */
     kg_prop_proc_write(NULL, "clear", 5, NULL);
     add(10324, "/dev/__properties__/", "/dev/envspoof/p10324/");
     remap_case(1110324, 5);
-    chk("клон без своего правила идёт по правилу приложения",
+    chk("клон без своего правила не переносится",
+        kg_remap_n == 0);
+    remap_case(10324, 5);
+    chk("сам профиль 0 переносится по своему правилу",
         kg_remap_n == 4 && strcmp(kg_remaps[0].src,
             "/dev/envspoof/p10324/property_info") == 0);
     add(1110324, "/dev/__properties__/", "/dev/envspoof/p1110324/");
     remap_case(1110324, 5);
-    chk("своё правило клона сильнее правила приложения",
+    chk("со своей записью клон идёт в свой каталог",
         kg_remap_n == 4 && strcmp(kg_remaps[0].src,
             "/dev/envspoof/p1110324/property_info") == 0);
 
@@ -296,21 +302,28 @@ int main(void) {
     chk("замена без '/' в цели отвергнута",
         add(10093, "/proc/x", "/dev/y/") == -EINVAL);
 
-    chk("appid действует во всех профилях",
-        add(10500, "/proc/cpuinfo", "/dev/envspoof/all/cpuinfo") > 0);
-    chk("профиль 0 видит appid-запись",
+    /* Правило профиля 0 не смеет трогать тот же пакет в других
+       профилях: его uid численно равен appid, и прежде ядро считало
+       такую запись общей на все профили. Приложение без своей подмены
+       уводилось в чужой каталог, открыть который его uid не может, и
+       висло на запуске. */
+    chk("запись профиля 0 заведена",
+        add(10500, "/proc/cpuinfo", "/dev/envspoof/b/p10500/cpuinfo") > 0);
+    chk("профиль 0 её видит",
         redir(10500, "/proc/cpuinfo") != NULL);
-    chk("профиль 11 видит appid-запись",
-        redir(1110500, "/proc/cpuinfo") != NULL);
+    chk("профиль 11 её не видит",
+        redir(1110500, "/proc/cpuinfo") == NULL);
+    chk("профиль 10 её не видит",
+        redir(1010500, "/proc/cpuinfo") == NULL);
 
-    chk("uid перекрывает appid",
-        add(1110500, "/proc/cpuinfo", "/dev/envspoof/11/cpuinfo") > 0);
+    chk("свою запись профиль 11 получает отдельно",
+        add(1110500, "/proc/cpuinfo", "/dev/envspoof/b/p1110500/cpuinfo") > 0);
     r = redir(1110500, "/proc/cpuinfo");
-    chk("для профиля 11 победила запись uid",
-        r != NULL && strcmp(r, "/dev/envspoof/11/cpuinfo") == 0);
+    chk("профиль 11 идёт в свой каталог",
+        r != NULL && strcmp(r, "/dev/envspoof/b/p1110500/cpuinfo") == 0);
     r = redir(10500, "/proc/cpuinfo");
-    chk("для профиля 0 осталась запись appid",
-        r != NULL && strcmp(r, "/dev/envspoof/all/cpuinfo") == 0);
+    chk("профиль 0 остался в своём каталоге",
+        r != NULL && strcmp(r, "/dev/envspoof/b/p10500/cpuinfo") == 0);
 
     chk("системный uid отвергнут", add(1000, "/proc/version", "/dev/x") == -ERANGE);
     chk("номер профиля сверх предела отвергнут",

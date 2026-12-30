@@ -46,10 +46,18 @@
 #define KG_CMD_MAX	512
 
 /*
- * key holds either a full uid (userid * KG_USER_OFF + appid), which matches
- * that one app in that one android user, or a bare appid (KG_APP_MIN..
- * KG_APP_MAX), which matches that app in every user. ABI 1 only ever wrote
- * bare appids, so ABI 1 commands keep their old meaning.
+ * key holds a full uid (userid * KG_USER_OFF + appid) and matches that one
+ * app in that one android user, and nothing else.
+ *
+ * A key used to match by bare appid as well, so that one entry covered the
+ * app in every user. The uid of an app in user 0 is itself a bare appid,
+ * and the two could not be told apart: every rule of user 0 silently
+ * reached the same package in users 10, 11 and the rest, where it pointed
+ * at a directory that uid cannot open. The property area of such an app
+ * could not be opened at all, its property subsystem went round in circles
+ * and the system killed it on the start timeout - apps hung without any
+ * spoofing of their own. Nothing ever wrote a bare appid on purpose: both
+ * writers name a full uid.
  *
  * A target ending in '/' matches by prefix: every path below it is rewritten
  * under redirect, which then has to end in '/' as well. The property area is
@@ -110,15 +118,12 @@ struct filename *kg_prop_redirect(struct filename *name)
 	rcu_read_lock();
 	t = rcu_dereference(kg_prop_map);
 	if (t) {
-		int exact = -1, wild = -1;
+		int exact = -1;
 
 		for (i = 0; i < t->count; i++) {
 			const struct kg_prop_entry *e = &t->e[i];
-			bool is_exact, is_wild;
 
-			is_exact = e->key == uid;
-			is_wild = e->key == appid;
-			if (!is_exact && !is_wild)
+			if (e->key != uid)
 				continue;
 			if (kg_prop_is_dir(e)) {
 				if (len <= e->tlen)
@@ -131,18 +136,11 @@ struct filename *kg_prop_redirect(struct filename *name)
 				if (memcmp(e->target, p, len) != 0)
 					continue;
 			}
-			if (is_exact) {
-				exact = i;
-				break;
-			}
-			if (wild < 0)
-				wild = i;
+			exact = i;
+			break;
 		}
 
-		/* a per-user key always wins over an all-users appid key,
-		 * whatever order they were added in
-		 */
-		i = exact >= 0 ? exact : wild;
+		i = exact;
 		if (i >= 0) {
 			const struct kg_prop_entry *e = &t->e[i];
 
@@ -549,7 +547,7 @@ static bool kg_prop_wanted(u32 uid, u32 appid)
 	t = rcu_dereference(kg_prop_map);
 	if (t) {
 		for (i = 0; i < t->count; i++) {
-			if (t->e[i].key != uid && t->e[i].key != appid)
+			if (t->e[i].key != uid)
 				continue;
 			if (strncmp(t->e[i].target, KG_PROP_AREA,
 				    sizeof(KG_PROP_AREA) - 1) != 0)
@@ -568,7 +566,7 @@ static bool kg_prop_lookup(u32 uid, u32 appid, const char *path,
 {
 	struct kg_prop_table *t;
 	size_t len = strnlen(path, KG_PROP_LEN);
-	int exact = -1, wild = -1, i;
+	int exact = -1, i;
 	bool found = false;
 
 	if (len == 0 || len >= KG_PROP_LEN)
@@ -579,11 +577,8 @@ static bool kg_prop_lookup(u32 uid, u32 appid, const char *path,
 	if (t) {
 		for (i = 0; i < t->count; i++) {
 			const struct kg_prop_entry *e = &t->e[i];
-			bool is_exact, is_wild;
 
-			is_exact = e->key == uid;
-			is_wild = e->key == appid;
-			if (!is_exact && !is_wild)
+			if (e->key != uid)
 				continue;
 			if (kg_prop_is_dir(e)) {
 				if (len <= e->tlen)
@@ -596,14 +591,11 @@ static bool kg_prop_lookup(u32 uid, u32 appid, const char *path,
 				if (memcmp(e->target, path, len) != 0)
 					continue;
 			}
-			if (is_exact) {
-				exact = i;
-				break;
-			}
-			if (wild < 0)
-				wild = i;
+			exact = i;
+			break;
 		}
-		i = exact >= 0 ? exact : wild;
+
+		i = exact;
 		if (i >= 0) {
 			const struct kg_prop_entry *e = &t->e[i];
 
