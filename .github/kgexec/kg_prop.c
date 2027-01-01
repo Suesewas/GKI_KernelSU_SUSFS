@@ -608,6 +608,34 @@ static bool kg_prop_wanted(u32 uid)
 	return hit;
 }
 
+/*
+ * Search key for a mapping. The real area gives the path as it stands; a
+ * copy from an earlier slot gives the name of its own context. Without the
+ * second case a process already moved onto a copy stayed on it: the area is
+ * rebuilt into a free slot whenever the set changes, and the old slot could
+ * neither be reused nor removed while one such process lived, so the layer
+ * had to drop it from under the process and the spoof fell away.
+ *
+ * The spoof root is not spelled out here: the layer chooses it. A context
+ * name is enough to tell a copy apart.
+ */
+static const char *kg_prop_key(const char *p, char *key, size_t len)
+{
+	const char *base;
+
+	if (strncmp(p, KG_PROP_AREA, sizeof(KG_PROP_AREA) - 1) == 0)
+		return p;
+	base = strrchr(p, '/');
+	if (!base)
+		return NULL;
+	base++;
+	if (strncmp(base, "u:object_r:", 11) != 0)
+		return NULL;
+	if (snprintf(key, len, "%s%s", KG_PROP_AREA, base) >= (int)len)
+		return NULL;
+	return key;
+}
+
 static void kg_prop_remap_now(void)
 {
 	struct mm_struct *mm = current->mm;
@@ -615,7 +643,7 @@ static void kg_prop_remap_now(void)
 	struct kg_prop_spot *head = NULL, *tail = NULL, *s;
 	char red[KG_PROP_LEN];
 	bool nomem = false;
-	char *buf;
+	char *buf, *key;
 	u32 uid, appid;
 
 	if (!mm)
@@ -626,11 +654,12 @@ static void kg_prop_remap_now(void)
 	if (appid < KG_APP_MIN || appid > KG_APP_MAX)
 		return;
 
-	buf = kmalloc(KG_PATH_MAX, GFP_KERNEL);
+	buf = kmalloc(KG_PATH_MAX * 2, GFP_KERNEL);
 	if (!buf) {
 		kg_prop_fail(&kg_fail_remap, "remap", uid, "-");
 		return;
 	}
+	key = buf + KG_PATH_MAX;
 
 	if (mmap_read_lock_killable(mm)) {
 		kfree(buf);
@@ -641,17 +670,19 @@ static void kg_prop_remap_now(void)
 		VMA_ITERATOR(vmi, mm, 0);
 
 		for_each_vma(vmi, vma) {
-			const char *p;
+			const char *p, *k;
 
 			if (!vma->vm_file)
 				continue;
 			p = d_path(&vma->vm_file->f_path, buf, KG_PATH_MAX);
 			if (IS_ERR(p))
 				continue;
-			if (strncmp(p, KG_PROP_AREA,
-				    sizeof(KG_PROP_AREA) - 1) != 0)
+			k = kg_prop_key(p, key, KG_PATH_MAX);
+			if (!k)
 				continue;
-			if (!kg_prop_lookup(uid, p, red, sizeof(red)))
+			if (!kg_prop_lookup(uid, k, red, sizeof(red)))
+				continue;
+			if (strcmp(red, p) == 0)
 				continue;
 			s = kmalloc(sizeof(*s), GFP_KERNEL);
 			if (!s) {
