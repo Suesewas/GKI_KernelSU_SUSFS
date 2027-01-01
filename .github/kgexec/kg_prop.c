@@ -24,6 +24,7 @@
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/task_work.h>
@@ -32,7 +33,7 @@
 
 #include <linux/kg_prop.h>
 
-#define KG_PROP_ABI	5
+#define KG_PROP_ABI	6
 #define KG_PROP_LEN	128
 #define KG_PROP_W	127
 #define KG_PROP_BITS	8
@@ -107,6 +108,7 @@ static u32 kg_fail_table;
 static u32 kg_fail_remap;
 static u32 kg_fail_open;
 static u32 kg_fail_short;
+static u32 kg_remap_q;
 static const char *kg_fail_kind;
 static u32 kg_fail_uid;
 static char kg_fail_path[KG_PROP_LEN];
@@ -490,6 +492,7 @@ static int kg_prop_show(struct seq_file *m, void *v)
 	seq_printf(m, "fail_remap %u\n", kg_fail_remap);
 	seq_printf(m, "fail_open %u\n", kg_fail_open);
 	seq_printf(m, "fail_short %u\n", kg_fail_short);
+	seq_printf(m, "remap_q %u\n", kg_remap_q);
 	if (kg_fail_kind)
 		seq_printf(m, "last_fail %s %u %s\n", kg_fail_kind,
 			   kg_fail_uid, kg_fail_path);
@@ -507,6 +510,8 @@ static int kg_prop_show(struct seq_file *m, void *v)
 
 	return 0;
 }
+
+static int kg_prop_remap_uid(u32 uid);
 
 static int kg_prop_proc_open(struct inode *inode, struct file *file)
 {
@@ -544,6 +549,8 @@ static ssize_t kg_prop_proc_write(struct file *file, const char __user *ubuf,
 		ret = kg_prop_only(key, target, redirect);
 	else if (strcmp(verb, "del") == 0 && got >= 2)
 		ret = kg_prop_del(key);
+	else if (strcmp(verb, "remap") == 0 && got >= 2)
+		ret = kg_prop_remap_uid(key);
 	else if (strcmp(verb, "clear") == 0)
 		ret = kg_prop_clear();
 	else if (strcmp(verb, "seal") == 0)
@@ -727,6 +734,53 @@ static void kg_prop_remap_work(struct callback_head *cb)
 {
 	kfree(cb);
 	kg_prop_remap_now();
+}
+
+/*
+ * A rule can arrive after the process is already up: the switch is turned
+ * on by hand, an app is added, the area is rebuilt when the operator
+ * properties change. Such a process keeps the mappings it inherited from
+ * zygote and reads the real device until it is restarted. Killing it is a
+ * poor cure, so the layer asks for the remap instead: the work queued here
+ * is the one the uid change already uses, and the task performs it itself.
+ * Asking twice costs nothing — a mapping already swapped no longer lives
+ * under the real area and is passed over.
+ *
+ * TWA_SIGNAL, not TWA_RESUME: an app's main thread waits in epoll for
+ * minutes at a time, and work left for its return to userspace would sit
+ * there just as long.
+ */
+static int kg_prop_remap_uid(u32 want)
+{
+	struct task_struct *p;
+	u32 appid = want % KG_USER_OFF;
+	unsigned int q = 0;
+
+	if (appid < KG_APP_MIN || appid > KG_APP_MAX)
+		return -EINVAL;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		struct callback_head *cb;
+
+		if (p->flags & PF_KTHREAD)
+			continue;
+		if (from_kuid(&init_user_ns, task_uid(p)) != want)
+			continue;
+		cb = kmalloc(sizeof(*cb), GFP_ATOMIC);
+		if (!cb)
+			break;
+		init_task_work(cb, kg_prop_remap_work);
+		if (task_work_add(p, cb, TWA_SIGNAL))
+			kfree(cb);
+		else
+			q++;
+	}
+	rcu_read_unlock();
+
+	kg_remap_q += q;
+	pr_info("remap uid %u queued %u\n", want, q);
+	return 0;
 }
 
 /*
