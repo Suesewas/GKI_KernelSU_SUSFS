@@ -619,7 +619,7 @@ static bool kg_prop_wanted(u32 uid)
  * The spoof root is not spelled out here: the layer chooses it. A context
  * name is enough to tell a copy apart.
  */
-static const char *kg_prop_key(const char *p, char *key, size_t len)
+static const char *kg_prop_map_key(const char *p, char *key, size_t len)
 {
 	const char *base;
 
@@ -677,7 +677,7 @@ static void kg_prop_remap_now(void)
 			p = d_path(&vma->vm_file->f_path, buf, KG_PATH_MAX);
 			if (IS_ERR(p))
 				continue;
-			k = kg_prop_key(p, key, KG_PATH_MAX);
+			k = kg_prop_map_key(p, key, KG_PATH_MAX);
 			if (!k)
 				continue;
 			if (!kg_prop_lookup(uid, k, red, sizeof(red)))
